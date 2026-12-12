@@ -28,6 +28,12 @@ export default async function handler(req, ctx) {
     'Authorization': `Bearer ${supabaseKey}`,
   };
 
+  // Dry run: POST /api/digest-cron?dry=1 (same auth). Does everything except email, and
+  // returns what would have happened per family (addresses masked). Safe to use any time.
+  const dry = new URL(req.url).searchParams.get('dry') === '1';
+  const results = [];
+  const mask = (e) => String(e || '').replace(/^(.).*(@.*)$/, '$1***$2');
+
   // Use waitUntil to process after response is sent
   const processAll = async () => {
     try {
@@ -47,7 +53,7 @@ export default async function handler(req, ctx) {
           );
           const children = await childRes.json();
           console.log('[Readily] Children found for', family.email, ':', children?.length || 0);
-          if (!children?.length) { console.log('[Readily] Skipping - no children:', family.email); continue; }
+          if (!children?.length) { console.log('[Readily] Skipping - no children:', family.email); results.push({ family: mask(family.email), outcome: 'skipped: no child profile' }); continue; }
           const child = children[0];
 
           const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -59,6 +65,7 @@ export default async function handler(req, ctx) {
           // A failed lookup is not "no notes": skip rather than send a misleading digest.
           if (!sessionsRes.ok || !Array.isArray(sessions)) {
             console.error('[Readily] Sessions lookup failed for', family.email, '- skipping');
+            results.push({ family: mask(family.email), outcome: 'skipped: sessions lookup failed', status: sessionsRes.status });
             continue;
           }
 
@@ -94,7 +101,11 @@ export default async function handler(req, ctx) {
           const html = renderDigestHtml(digest, { week, appUrl });
 
 
-          await fetch('https://api.resend.com/emails', {
+          if (dry) {
+            results.push({ family: mask(family.email), outcome: 'dry-run: would send', kind: digest.kind, ai: digest.generatedByAi, subject: `${child.name}'s Weekly Digest — ${week}` });
+            continue;
+          }
+          const sendRes = await fetch('https://api.resend.com/emails', {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${resendKey}`, 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -104,10 +115,18 @@ export default async function handler(req, ctx) {
               html,
             }),
           });
-
-          console.log('[Readily] Digest sent successfully to', family.email);
+          // Resend returns 401/403/422 etc. for bad keys or rejected sends; never report those as sent.
+          const sendBody = await sendRes.text();
+          if (!sendRes.ok) {
+            console.error('[Readily] Resend REJECTED digest for', family.email, '- status', sendRes.status, sendBody.slice(0, 300));
+            results.push({ family: mask(family.email), outcome: 'resend rejected', status: sendRes.status });
+            continue;
+          }
+          results.push({ family: mask(family.email), outcome: 'sent', kind: digest.kind });
+          console.log('[Readily] Digest sent successfully to', family.email, '- Resend status', sendRes.status, sendBody.slice(0, 120));
         } catch(e) {
           console.error(`[Readily] Error for family ${family.id}:`, e.message);
+          results.push({ family: mask(family.email), outcome: 'error', message: e.message });
         }
       }
       console.log('[Readily] Digest cron complete');
@@ -117,6 +136,12 @@ export default async function handler(req, ctx) {
   };
 
   // Use waitUntil if available (Vercel edge), otherwise just run
+  if (dry) {
+    await processAll();
+    return new Response(JSON.stringify({ dry: true, results }, null, 2), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    });
+  }
   if (ctx?.waitUntil) {
     ctx.waitUntil(processAll());
   } else {
